@@ -1,0 +1,23 @@
+.env
+usajobs_session.json
+usajobs_log.jsonl
+usajobs_config.json
+
+# Python runtime artifacts
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Virtual environments
+.venv/
+.venv
+venv/
+env/
+
+# OS/editor metadata
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo

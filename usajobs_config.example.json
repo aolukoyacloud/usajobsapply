@@ -1,0 +1,13 @@
+{
+  "saved_search_url": "https://www.usajobs.gov/search/results/?j=2210&hp=public",
+  "resume_keyword": "Your Resume Keyword",
+  "document_keywords": [
+    "CISSP",
+    "AWS"
+  ],
+  "how_heard": "usajobs",
+  "delay_between_apps_seconds": 3,
+  "log_file": "usajobs_log.jsonl",
+  "skip_already_applied": true,
+  "session_file": "usajobs_session.json"
+}
