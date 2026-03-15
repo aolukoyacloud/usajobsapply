@@ -22,8 +22,11 @@ import getpass
 import json
 import sys
 import re
+import contextvars
+import contextlib
+from dataclasses import dataclass
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 import argparse
 
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeout
@@ -38,6 +41,8 @@ DEFAULT_CONFIG = {
     "document_keywords": [],        # e.g. ["CISSP", "AWS", "Security+", "Cloud"]
     "how_heard": "usajobs",         # matched against survey radio options
     "delay_between_apps_seconds": 3,
+    "max_concurrent_browsers": 1,
+    "max_detached_manual_windows": 2,
     "log_file": "usajobs_log.jsonl",
     "skip_already_applied": True,
     "session_file": "usajobs_session.json",  # saved browser session — skip login on reuse
@@ -140,27 +145,60 @@ def prompt_config():
     if d.isdigit():
         cfg["delay_between_apps_seconds"] = int(d)
 
+    b = input(f"Number of browsers to run at once [{cfg['max_concurrent_browsers']}]: ").strip()
+    if b.isdigit() and int(b) > 0:
+        cfg["max_concurrent_browsers"] = int(b)
+
+    m = input(f"Max detached manual windows [{cfg['max_detached_manual_windows']}]: ").strip()
+    if m.isdigit() and int(m) >= 0:
+        cfg["max_detached_manual_windows"] = int(m)
+
     save_config(cfg)
     return cfg
 
 
 def log_result(cfg: dict, title: str, url: str, status: str, notes: str = ""):
+    entries = load_log(cfg)
     entry = {
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
         "title": title,
         "url": url,
         "status": status,
         "notes": notes,
     }
-    with open(cfg["log_file"], "a") as f:
-        f.write(json.dumps(entry) + "\n")
+
+    # Canonical log model: keep only the latest entry per URL.
+    by_url = {e.get("url", ""): e for e in entries if e.get("url")}
+    by_url[url] = entry
+    merged = sorted(by_url.values(), key=lambda e: e.get("timestamp", ""))
+
+    with open(cfg["log_file"], "w") as f:
+        for item in merged:
+            f.write(json.dumps(item) + "\n")
 
 
 def load_log(cfg: dict) -> list:
     log_path = Path(cfg["log_file"])
     if not log_path.exists():
         return []
-    return [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
+    raw_entries = []
+    for line in log_path.read_text().splitlines():
+        if not line.strip():
+            continue
+        with contextlib.suppress(json.JSONDecodeError):
+            raw_entries.append(json.loads(line))
+
+    # Dedup for read-accuracy too: latest entry wins per URL.
+    by_url = {}
+    for entry in raw_entries:
+        url = entry.get("url")
+        if not url:
+            continue
+        current = by_url.get(url)
+        if current is None or entry.get("timestamp", "") >= current.get("timestamp", ""):
+            by_url[url] = entry
+
+    return sorted(by_url.values(), key=lambda e: e.get("timestamp", ""))
 
 #  Playwright helpers 
 
@@ -205,15 +243,97 @@ async def click_first_visible(page, selectors: list, timeout: int = 4000) -> boo
     return False
 
 
+@dataclass
+class PromptRequest:
+    worker_label: str
+    prompt: str
+    allow_skip: bool
+    future: asyncio.Future
+
+
+class PromptCoordinator:
+    def __init__(self):
+        self.queue: asyncio.Queue = asyncio.Queue()
+        self._task = None
+        self._pending = set()
+
+    async def start(self):
+        if self._task is None:
+            self._task = asyncio.create_task(self._run_loop())
+
+    async def stop(self):
+        self._cancel_all_pending()
+        if self._task is not None:
+            await self.queue.put(None)
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._task
+            self._task = None
+
+    async def request(self, worker_label: str, prompt: str, allow_skip: bool = True) -> str:
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        self._pending.add(fut)
+        await self.queue.put(PromptRequest(worker_label=worker_label, prompt=prompt, allow_skip=allow_skip, future=fut))
+        try:
+            return await fut
+        finally:
+            self._pending.discard(fut)
+
+    def _cancel_all_pending(self):
+        for fut in list(self._pending):
+            if not fut.done():
+                fut.cancel()
+
+    async def _run_loop(self):
+        try:
+            while True:
+                req = await self.queue.get()
+                if req is None:
+                    return
+                if req.future.cancelled() or req.future.done():
+                    continue
+
+                suffix = " (press Enter to continue, or type 'skip'): " if req.allow_skip else " (press Enter): "
+                message = f"\n  [{req.worker_label}] [PAUSE]  {req.prompt}{suffix}"
+                try:
+                    answer = await asyncio.to_thread(input, message)
+                except KeyboardInterrupt:
+                    self._cancel_all_pending()
+                    if not req.future.done():
+                        req.future.cancel()
+                    raise
+                except Exception as e:
+                    if not req.future.done():
+                        req.future.set_exception(e)
+                    continue
+
+                if not req.future.done():
+                    req.future.set_result((answer or "").strip().lower())
+        finally:
+            self._cancel_all_pending()
+
+
 async def pause_for_user(prompt: str, allow_skip: bool = True) -> str:
     """
     Print prompt in terminal and wait for user input.
     Returns 'skip' or '' (continue).
     The browser stays open and interactive while we wait.
     """
+    label = WORKER_LABEL.get()
+    coordinator = PROMPT_COORDINATOR.get()
+    if coordinator is not None:
+        return await coordinator.request(label, prompt, allow_skip=allow_skip)
+
     suffix = " (press Enter to continue, or type 'skip'): " if allow_skip else " (press Enter): "
-    answer = input(f"\n  [PAUSE]  {prompt}{suffix}").strip().lower()
+    async with INPUT_LOCK:
+        answer = input(f"\n  [{label}] [PAUSE]  {prompt}{suffix}").strip().lower()
     return answer
+
+
+WORKER_LABEL = contextvars.ContextVar("worker_label", default="MAIN")
+INPUT_LOCK = asyncio.Lock()
+PROMPT_COORDINATOR = contextvars.ContextVar("prompt_coordinator", default=None)
+AUTO_HANDOFF_MODE = contextvars.ContextVar("auto_handoff_mode", default=False)
 
 #  Login flow 
 
@@ -553,15 +673,40 @@ async def scrape_job_links(page, cfg: dict, debug: bool = False, page_num: int =
             continue
 
     print(f"  Total found: {total_on_page} | Already seen: {skipped_applied} | Queued to apply: {len(jobs)}")
-    return jobs
+    return jobs, total_on_page
 
 #  Application step handlers 
 
-async def step_apply_button(page, job_url: str) -> tuple:
+async def step_apply_button(page, job_url: str, debug: bool = False) -> tuple:
     try:
         await page.goto(job_url, wait_until="domcontentloaded", timeout=30000)
     except PlaywrightTimeout:
-        return False, ""
+        return False, "no_apply_button"
+
+    # Give client-side controls a brief moment to render on SPA job pages.
+    await asyncio.sleep(0.6)
+
+    body_text = ""
+    with contextlib.suppress(Exception):
+        body_text = (await page.inner_text("body")).lower()
+
+    no_apply_signals = [
+        "no longer accepting", "not accepting applications",
+        "announcement closed", "this job is closed",
+        "does not accept online applications", "apply by mail",
+    ]
+    has_no_apply_signal = any(s in body_text for s in no_apply_signals)
+
+    # Prefer deterministic link targets over generic "Apply" text buttons.
+    direct_apply_link = page.locator("a[href*='ApplyStart'], a[href*='/applicant/application/']").first
+    has_direct_apply_link = False
+    with contextlib.suppress(Exception):
+        has_direct_apply_link = await direct_apply_link.count() > 0
+
+    if has_no_apply_signal and not has_direct_apply_link:
+        if debug:
+            print("     [SKIP]  Job page indicates no online apply button")
+        return False, "no_apply_button"
 
     apply_selectors = [
         "a[href*='ApplyStart']",            # real apply button: /Applicant/Application/ApplyStart/{id}
@@ -571,41 +716,44 @@ async def step_apply_button(page, job_url: str) -> tuple:
         "button:has-text('Apply')",
         ".usajobs-joa-apply-button",
     ]
-    clicked = await click_first_visible(page, apply_selectors)
-    if not clicked:
-        # Double-check by looking for the ApplyStart link directly in page source
-        # (it may not be "visible" but still present)
-        apply_link = page.locator("a[href*='ApplyStart'], a[href*='applicant/application']").first
-        try:
-            if await apply_link.count() > 0:
-                await apply_link.click(force=True)
-                clicked = True
-        except Exception:
-            pass
 
-        if not clicked:
-            # Check page for signals that there genuinely is no apply button
-            body = (await page.inner_text("body")).lower()
-            no_apply_signals = [
-                "no longer accepting", "not accepting applications",
-                "announcement closed", "this job is closed",
-                "does not accept online applications", "apply by mail",
-            ]
-            reason = next((s for s in no_apply_signals if s in body), None)
-            if reason:
-                if debug:
-                    print(f"     [SKIP]  No Apply button — skipping ({reason})")
-            else:
-                if debug:
-                    print(f"     [SKIP]  No Apply button found — skipping")
-            return False, "no_apply_button"
+    has_any_apply_selector = False
+    for sel in apply_selectors:
+        with contextlib.suppress(Exception):
+            if await page.locator(sel).count() > 0:
+                has_any_apply_selector = True
+                break
+
+    if not has_direct_apply_link and not has_any_apply_selector:
+        if debug:
+            print("     [SKIP]  No apply selectors found on this posting")
+        return False, "no_apply_button"
+
+    clicked = False
+
+    # Try direct known apply link first when present.
+    if has_direct_apply_link:
+        try:
+            await direct_apply_link.click(force=True)
+            clicked = True
+        except Exception:
+            clicked = False
+
+    # Fall back to generic selectors only if direct link click failed.
+    if not clicked:
+        clicked = await click_first_visible(page, apply_selectors)
+
+    if not clicked:
+        if debug:
+            print("     [SKIP]  No Apply button found — skipping")
+        return False, "no_apply_button"
 
     arrived = await wait_for_url_fragment(page, "/applicant/application/", timeout=10000)
     if not arrived:
         # Also check for ApplyStart redirect which may take longer
         arrived = await wait_for_url_fragment(page, "ApplyStart", timeout=5000)
     if not arrived:
-        print("     [SKIP]  Apply button clicked but did not reach application — skipping")
+        print("     [SKIP]  Apply button missing/invalid for this posting — skipping")
         return False, "no_apply_button"
 
     m = re.search(r"/applicant/application/(\d+)/", page.url)
@@ -689,19 +837,42 @@ async def step_select_documents(page, app_id: str, cfg: dict) -> bool:
 
     # Labels say "Select\n{name}" or "Unselect\n{name}"
     # Checkboxes are hidden (opacity-0) — must click the label element itself
-    # Select ALL documents — click any label still showing "Select"
+    # Select by configured keywords when possible; fallback to select-all.
     labels = await page.locator("label[for^='selectedDoc_']").all()
+    selectable_labels = []
+
     for label in labels:
         try:
             txt = (await label.inner_text()).strip()
             name = txt.split("\n")[-1].strip()
             if txt.lower().startswith("select"):
-                # Not yet selected — click label to toggle checkbox
-                await label.dispatch_event('click')
-                await asyncio.sleep(0.3)
-                print(f"     [OK] Selected doc: '{name}'")
+                selectable_labels.append((label, name))
             else:
                 print(f"       Already selected: '{name}'")
+        except Exception:
+            continue
+
+    keywords = [str(k).strip().lower() for k in cfg.get("document_keywords", []) if str(k).strip()]
+    labels_to_select = selectable_labels
+
+    if keywords and selectable_labels:
+        matched = []
+        for label, name in selectable_labels:
+            lname = name.lower()
+            if any(kw in lname for kw in keywords):
+                matched.append((label, name))
+
+        if matched:
+            labels_to_select = matched
+            print(f"     [OK] Doc keyword match mode: selecting {len(matched)} matching document(s)")
+        else:
+            print("     [WARN]  No document keyword matches found — selecting all available documents")
+
+    for label, name in labels_to_select:
+        try:
+            await label.dispatch_event('click')
+            await asyncio.sleep(0.3)
+            print(f"     [OK] Selected doc: '{name}'")
         except Exception:
             continue
 
@@ -874,10 +1045,14 @@ async def step_agency_system(page) -> tuple:
     For non-USAStaffing agencies, hands off immediately.
     """
     current = page.url
+    auto_handoff = AUTO_HANDOFF_MODE.get()
 
     # Non-USAStaffing agency — hand off immediately
     if "usastaffing.gov" not in current:
         print(f"  [AGENCY]  External agency system: {current[:70]}")
+        if auto_handoff:
+            print("     [QUEUE] Manual handoff queued (detached window).")
+            return "needs_manual", f"Manual handoff queued (external): {current[:55]}"
         print(f"     This is not USAStaffing — handing off to you.")
         ans = await pause_for_user(
             "Complete the application in the browser, press Enter when submitted (or 'skip')"
@@ -946,6 +1121,9 @@ async def step_agency_system(page) -> tuple:
 
     # ── Hand off to user for remaining pages ───────────────────────────────────
     print(f"\n  [AGENCY]  Handing off — complete the remaining questionnaire pages.")
+    if auto_handoff:
+        print("     [QUEUE] Manual handoff queued (detached window).")
+        return "needs_manual", f"Manual handoff queued (USAStaffing): {page.url[:55]}"
     print(f"     Browser is yours. Come back and press Enter when you've submitted.")
     ans = await pause_for_user(
         "Press Enter once submitted (or 'skip' to move to next job)"
@@ -956,10 +1134,10 @@ async def step_agency_system(page) -> tuple:
 
 #  Per-job orchestration 
 
-async def apply_to_job(page, job: dict, cfg: dict) -> tuple:
+async def apply_to_job(page, job: dict, cfg: dict, debug: bool = False) -> tuple:
     url   = job["url"]
 
-    ok, app_id = await step_apply_button(page, url)
+    ok, app_id = await step_apply_button(page, url, debug=debug)
     if not ok:
         reason = app_id if app_id == "no_apply_button" else "Could not reach application"
         return "skipped", reason
@@ -987,12 +1165,267 @@ async def apply_to_job(page, job: dict, cfg: dict) -> tuple:
     if "usajobs.gov" not in page.url:
         return await step_agency_system(page)
 
+    if AUTO_HANDOFF_MODE.get():
+        return "needs_manual", f"Manual handoff queued (USAJobs): {page.url[:55]}"
+
     ans = await pause_for_user("Still on USAJobs — complete manually then press Enter")
     if ans == "skip":
         return "skipped", "Stayed on USAJobs after certify"
     return "applied", "Completed manually"
 
 #  Main run loop 
+
+async def apply_to_job_in_worker(
+    p,
+    cfg: dict,
+    job: dict,
+    session_path: Path,
+    worker_id: int,
+    prompt_coordinator: PromptCoordinator = None,
+    auto_handoff_mode: bool = False,
+    detached_sessions: list = None,
+    max_detached_windows: int = 0,
+    worker_gate: asyncio.Event = None,
+    debug: bool = False,
+    existing_browser=None,
+    existing_context=None,
+    existing_page=None,
+) -> tuple:
+    token = WORKER_LABEL.set(f"W{worker_id}")
+    prompt_token = PROMPT_COORDINATOR.set(prompt_coordinator)
+    handoff_token = AUTO_HANDOFF_MODE.set(auto_handoff_mode)
+    browser = None
+    context = None
+    page = None
+    owns_browser = False
+    owns_context = False
+    try:
+        use_existing_page = existing_page is not None
+        if use_existing_page:
+            browser = existing_browser
+            context = existing_context
+            page = existing_page
+            if page is None or page.is_closed():
+                page = await context.new_page()
+        else:
+            browser = await p.chromium.launch(headless=False, slow_mo=80)
+            owns_browser = True
+            context_kwargs = {"viewport": {"width": 1280, "height": 900}}
+            if session_path.exists():
+                context_kwargs["storage_state"] = str(session_path)
+            context = await browser.new_context(**context_kwargs)
+            owns_context = True
+            page = await context.new_page()
+
+        status, notes = await apply_to_job(page, job, cfg, debug=debug)
+
+        if status == "needs_manual":
+            if worker_gate is not None:
+                worker_gate.clear()
+            detached_count = len(detached_sessions) if detached_sessions is not None else 0
+            can_keep_detached = use_existing_page or detached_count < max_detached_windows
+            if detached_sessions is not None and can_keep_detached:
+                detached_sessions.append({
+                    "worker": f"W{worker_id}",
+                    "title": job.get("title", "Unknown"),
+                    "url": page.url,
+                    "job_url": job.get("url", ""),
+                    "browser": browser,
+                    "context": context,
+                    "page": page,
+                    "persistent": use_existing_page,
+                })
+                if not use_existing_page:
+                    browser = None
+                    context = None
+                notes = f"{notes} [detached window kept open]"
+            else:
+                notes = f"{notes} [queued without detached window]"
+        return status, notes
+    except asyncio.CancelledError:
+        return "skipped", "Worker cancelled"
+    except Exception as e:
+        return "error", str(e)
+    finally:
+        if context and owns_context:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.shield(context.close())
+        if browser and owns_browser:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.shield(browser.close())
+        AUTO_HANDOFF_MODE.reset(handoff_token)
+        PROMPT_COORDINATOR.reset(prompt_token)
+        WORKER_LABEL.reset(token)
+
+
+async def apply_jobs_concurrently(
+    p,
+    cfg: dict,
+    jobs: list,
+    session_path: Path,
+    max_browsers: int,
+    debug: bool = False,
+    primary_browser=None,
+    primary_context=None,
+    primary_page=None,
+) -> list:
+    prompt_coordinator = PromptCoordinator()
+    detached_sessions = []
+    max_detached_windows_cfg = max(0, int(cfg.get("max_detached_manual_windows", 2)))
+    max_detached_windows = max(max_detached_windows_cfg, max_browsers)
+    checkpoint_lock = asyncio.Lock()
+    state_lock = asyncio.Lock()
+    inflight_zero = asyncio.Event()
+    inflight_zero.set()
+    inflight_workers = 0
+    worker_gate = asyncio.Event()
+    worker_gate.set()
+    await prompt_coordinator.start()
+
+    if max_detached_windows != max_detached_windows_cfg:
+        print(
+            f"  [MANUAL] Raised detached window cap to {max_detached_windows} "
+            f"to match active browsers ({max_browsers})."
+        )
+
+    async def resolve_manual_checkpoint_if_needed():
+        async with checkpoint_lock:
+            if not detached_sessions:
+                return
+
+            print(f"\n  [MANUAL] Detached manual windows open: {len(detached_sessions)}")
+            for i, s in enumerate(detached_sessions, start=1):
+                print(f"     [{i:02d}] {s['worker']}  {s['title'][:50]}  {s['url'][:70]}")
+
+            await asyncio.to_thread(
+                input,
+                "\n  [MANUAL] Finish all detached manual applications in the open windows, then press Enter to continue: ",
+            )
+
+            # User confirmed completion for all open manual windows in this checkpoint.
+            for s in detached_sessions:
+                job_url = s.get("job_url", "")
+                title = s.get("title", "Unknown")
+                if job_url:
+                    log_result(
+                        cfg,
+                        title,
+                        job_url,
+                        "applied",
+                        "User confirmed completion at shared manual checkpoint",
+                    )
+                    print(f"  [OK] APPLIED — {title[:45]} — confirmed at shared checkpoint")
+
+            for s in detached_sessions:
+                if s.get("persistent"):
+                    continue
+                context = s.get("context")
+                browser = s.get("browser")
+                if context:
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await asyncio.shield(context.close())
+                if browser:
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await asyncio.shield(browser.close())
+            detached_sessions.clear()
+
+    job_queue = asyncio.Queue()
+    for i, job in enumerate(jobs):
+        await job_queue.put((i, job))
+    for _ in range(max_browsers):
+        await job_queue.put(None)
+
+    results = []
+
+    async def mark_worker_start():
+        nonlocal inflight_workers
+        async with state_lock:
+            inflight_workers += 1
+            inflight_zero.clear()
+
+    async def mark_worker_done():
+        nonlocal inflight_workers
+        async with state_lock:
+            inflight_workers = max(0, inflight_workers - 1)
+            if inflight_workers == 0:
+                inflight_zero.set()
+
+    async def worker_loop(worker_id: int):
+        while True:
+            await worker_gate.wait()
+            async with checkpoint_lock:
+                if not worker_gate.is_set():
+                    continue
+                item = await job_queue.get()
+            if item is None:
+                return
+
+            index, job = item
+            await mark_worker_start()
+            print()
+            print(f"  [W{worker_id}] Starting: {job['title'][:60]}")
+            try:
+                use_primary_worker = (
+                    worker_id == 1
+                    and primary_page is not None
+                    and primary_context is not None
+                )
+                status, notes = await apply_to_job_in_worker(
+                    p,
+                    cfg,
+                    job,
+                    session_path,
+                    worker_id=worker_id,
+                    prompt_coordinator=prompt_coordinator,
+                    auto_handoff_mode=True,
+                    detached_sessions=detached_sessions,
+                    max_detached_windows=max_detached_windows,
+                    worker_gate=worker_gate,
+                    debug=debug,
+                    existing_browser=primary_browser if use_primary_worker else None,
+                    existing_context=primary_context if use_primary_worker else None,
+                    existing_page=primary_page if use_primary_worker else None,
+                )
+            except asyncio.CancelledError:
+                status, notes = "skipped", "Worker cancelled"
+            finally:
+                await mark_worker_done()
+
+            log_result(cfg, job["title"], job["url"], status, notes)
+            icons = {"applied": "[OK]", "skipped": "[SKIP] ", "needs_manual": "[MANUAL]", "error": "[ERR]"}
+            print(f"  {icons.get(status,'?')} {status.upper()} — {job['title'][:45]} — {notes}")
+            results.append((index, status, notes))
+
+            if status == "needs_manual" and detached_sessions:
+                worker_gate.clear()
+                try:
+                    await inflight_zero.wait()
+                    await resolve_manual_checkpoint_if_needed()
+                finally:
+                    worker_gate.set()
+
+    tasks = [asyncio.create_task(worker_loop(i + 1)) for i in range(max_browsers)]
+    try:
+        await asyncio.gather(*tasks)
+    except KeyboardInterrupt:
+        print("\n  [INTERRUPT] Ctrl+C received — cancelling active workers...")
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    except Exception:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    finally:
+        await prompt_coordinator.stop()
+
+    if detached_sessions:
+        await resolve_manual_checkpoint_if_needed()
+
+    return sorted(results, key=lambda item: item[0])
+
 
 async def run(cfg: dict, creds: dict, debug: bool = False):
     browser = None
@@ -1030,71 +1463,169 @@ async def run(cfg: dict, creds: dict, debug: bool = False):
             print(f"  [SESSION] Session saved to {session_path}")
 
         #  Scrape and apply loop — paginate if user says no 
-        applied = skipped = errors = 0
+        applied = skipped = needs_manual = errors = 0
+        total_jobs_seen = 0
+        total_jobs_queued = 0
+        total_jobs_already_seen = 0
+        pages_visited = 0
+        pages_auto_skipped = 0
+        skip_reasons = {}
+        error_reasons = {}
+        run_filtered_urls = set()
         current_page = 1
+        max_browsers = max(1, int(cfg.get("max_concurrent_browsers", 1)))
+        stop_reason = "Completed all available pages"
 
-        while True:
-            jobs = await scrape_job_links(page, cfg, debug=debug, page_num=current_page)
-            if not jobs:
-                if current_page == 1:
-                    print("  No jobs found. Check your saved_search_url in config.")
-                else:
-                    print(f"  No more jobs on page {current_page}. Done.")
-                await browser.close()
+        def track_outcome(status: str, notes: str):
+            nonlocal applied, skipped, needs_manual, errors
+            reason = (notes or "").strip() or "unspecified"
+            if status == "applied":
+                applied += 1
                 return
+            if status == "skipped":
+                skipped += 1
+                skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
+                return
+            if status == "needs_manual":
+                needs_manual += 1
+                return
+            errors += 1
+            error_reasons[reason] = error_reasons.get(reason, 0) + 1
 
-            #  Confirm before applying 
-            print(f"\n{''*60}")
-            for i, j in enumerate(jobs):
-                print(f"  [{i+1:02d}] {j['title'][:65]}")
-            print(f"{''*60}")
-            answer = input(f"\n  Page {current_page} — Apply to {len(jobs)} job(s)? [y/N]: ").strip().lower()
-            if answer != "y":
-                # Peek at next page
-                next_jobs = await scrape_job_links(page, cfg, debug=debug, page_num=current_page + 1)
-                if not next_jobs:
-                    await browser.close()
-                    print("\n  No more pages. Exiting.")
-                    return
-                print(f"  Page {current_page + 1} has {len(next_jobs)} job(s).")
-                current_page += 1
-                continue
+        try:
+            while True:
+                jobs, total_on_page = await scrape_job_links(page, cfg, debug=debug, page_num=current_page)
+                pages_visited += 1
+                total_jobs_seen += total_on_page
+                total_jobs_already_seen += max(0, total_on_page - len(jobs))
 
-            #  Apply this page 
-            for i, job in enumerate(jobs):
+                if not jobs:
+                    if total_on_page == 0:
+                        # Truly no results on this page at all
+                        if current_page == 1:
+                            print("  No jobs found. Check your saved_search_url in config.")
+                            stop_reason = "No jobs found on first page"
+                        else:
+                            print(f"  No more jobs on page {current_page}. Done.")
+                            stop_reason = f"Reached end of results at page {current_page}"
+                        break
+                    else:
+                        # Results exist but all already applied/skipped
+                        pages_auto_skipped += 1
+                        print(
+                            f"  [SKIP] Page {current_page} auto-skipped: all {total_on_page} job(s) already seen "
+                            "(applied/skipped)."
+                        )
+                        current_page += 1
+                        await asyncio.sleep(0.5)
+                        continue
+
+                total_jobs_queued += len(jobs)
+                for job in jobs:
+                    run_filtered_urls.add(job["url"])
+
+                #  Confirm before applying 
                 print(f"\n{''*60}")
-                print(f"  Job {i+1}/{len(jobs)}: {job['title'][:60]}")
+                for i, j in enumerate(jobs):
+                    print(f"  [{i+1:02d}] {j['title'][:65]}")
                 print(f"{''*60}")
-                try:
-                    status, notes = await apply_to_job(page, job, cfg)
-                except KeyboardInterrupt:
-                    print("\n\n  Interrupted — stopping after current job.")
-                    await browser.close()
-                    return
-                except Exception as e:
-                    status, notes = "error", str(e)
-                    print(f"  [ERR] Unexpected error: {e}")
+                answer = input(f"\n  Page {current_page} — Apply to {len(jobs)} job(s)? [y/N]: ").strip().lower()
+                if answer != "y":
+                    # Peek at next page
+                    next_jobs, _ = await scrape_job_links(page, cfg, debug=debug, page_num=current_page + 1)
+                    if not next_jobs:
+                        print("\n  No more pages. Exiting.")
+                        stop_reason = f"User skipped page {current_page}; no jobs on next page"
+                        break
+                    print(f"  Page {current_page + 1} has {len(next_jobs)} job(s).")
+                    current_page += 1
+                    continue
 
-                log_result(cfg, job["title"], job["url"], status, notes)
-                icons = {"applied": "[OK]", "skipped": "[SKIP] ", "error": "[ERR]"}
-                print(f"  {icons.get(status,'?')} {status.upper()} — {notes}")
+                #  Apply this page 
+                if max_browsers > 1:
+                    print(f"\n  [MODE] Parallel mode enabled: {max_browsers} total browser window(s) including the search window")
+                    try:
+                        results = await apply_jobs_concurrently(
+                            p,
+                            cfg,
+                            jobs,
+                            session_path,
+                            max_browsers=max_browsers,
+                            debug=debug,
+                            primary_browser=browser,
+                            primary_context=context,
+                            primary_page=page,
+                        )
+                    except KeyboardInterrupt:
+                        print("\n\n  Interrupted — stopped parallel workers cleanly.")
+                        stop_reason = "Interrupted by user"
+                        break
+                    for _, status, notes in results:
+                        track_outcome(status, notes)
+                else:
+                    for i, job in enumerate(jobs):
+                        print(f"\n{''*60}")
+                        print(f"  Job {i+1}/{len(jobs)}: {job['title'][:60]}")
+                        print(f"{''*60}")
+                        try:
+                            status, notes = await apply_to_job(page, job, cfg, debug=debug)
+                        except KeyboardInterrupt:
+                            print("\n\n  Interrupted — stopping after current job.")
+                            stop_reason = "Interrupted by user"
+                            break
+                        except Exception as e:
+                            status, notes = "error", str(e)
+                            print(f"  [ERR] Unexpected error: {e}")
 
-                if   status == "applied":  applied  += 1
-                elif status == "skipped":  skipped  += 1
-                else:                      errors   += 1
+                        log_result(cfg, job["title"], job["url"], status, notes)
+                        icons = {"applied": "[OK]", "skipped": "[SKIP] ", "needs_manual": "[MANUAL]", "error": "[ERR]"}
+                        print(f"  {icons.get(status,'?')} {status.upper()} — {notes}")
 
-                if i < len(jobs) - 1:
-                    d = cfg["delay_between_apps_seconds"]
-                    print(f"\n  [WAIT] Waiting {d}s before next job...")
-                    await asyncio.sleep(d)
+                        track_outcome(status, notes)
 
-            # After finishing this page, move to next
-            current_page += 1
+                        if i < len(jobs) - 1:
+                            d = cfg["delay_between_apps_seconds"]
+                            print(f"\n  [WAIT] Waiting {d}s before next job...")
+                            await asyncio.sleep(d)
 
-        await browser.close()
+                if stop_reason == "Interrupted by user":
+                    break
+
+                # After finishing this page, move to next
+                current_page += 1
+        except KeyboardInterrupt:
+            stop_reason = "Interrupted by user"
+            print("\n\n  Interrupted — printing final summary...")
+        finally:
+            if browser:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await asyncio.shield(browser.close())
+
+    canonical_entries = load_log(cfg)
+    status_by_url = {e.get("url", ""): e.get("status", "") for e in canonical_entries}
+    applied_in_filtered = sum(1 for u in run_filtered_urls if status_by_url.get(u) == "applied")
+    remaining_to_apply = max(0, len(run_filtered_urls) - applied_in_filtered)
+    attempts_this_run = applied + skipped + needs_manual + errors
 
     print(f"\n{''*60}")
-    print(f"  [DONE] Done!   Applied: {applied}   Skipped: {skipped}   Errors: {errors}")
+    print("  [DONE] Run summary")
+    print(f"  Reason ended: {stop_reason}")
+    print(f"  Pages visited: {pages_visited} (auto-skipped: {pages_auto_skipped})")
+    print(f"  Jobs seen by filters: {total_jobs_seen}")
+    print(f"  Jobs already seen in log: {total_jobs_already_seen}")
+    print(f"  Jobs queued this run: {total_jobs_queued}")
+    print(f"  Jobs attempted this run: {attempts_this_run}")
+    print(f"  Applied this run: {applied}")
+    print(f"  Remaining to apply (filtered-not-applied): {remaining_to_apply}")
+    print(f"  Skipped this run: {skipped} | Needs manual: {needs_manual} | Errors: {errors}")
+    if skip_reasons:
+        print("  Skip breakdown:")
+        for reason, count in sorted(skip_reasons.items(), key=lambda item: item[1], reverse=True):
+            print(f"    - {count}: {reason}")
+    if error_reasons:
+        print("  Error breakdown:")
+        for reason, count in sorted(error_reasons.items(), key=lambda item: item[1], reverse=True):
+            print(f"    - {count}: {reason}")
     print(f"  [RESUME] Log: {cfg['log_file']}")
     print(f"{''*60}\n")
 
@@ -1107,6 +1638,7 @@ def main():
     parser.add_argument("--setup",         action="store_true", help="Run interactive config setup")
     parser.add_argument("--log",           action="store_true", help="Print application log")
     parser.add_argument("--config",        type=str,            help="Path to a custom config JSON file")
+    parser.add_argument("--browsers",      type=int,            help="Override max concurrent browsers for this run")
     parser.add_argument("--clear-session", action="store_true", help="Delete saved session and force fresh login")
     parser.add_argument("--debug",         action="store_true", help="Show verbose debug output")
     args = parser.parse_args()
@@ -1134,7 +1666,7 @@ def main():
             print("No log entries yet.")
             return
         for e in entries:
-            icon = {"applied": "[OK]", "skipped": "[SKIP] ", "error": "[ERR]"}.get(e["status"], "?")
+            icon = {"applied": "[OK]", "skipped": "[SKIP] ", "needs_manual": "[MANUAL]", "error": "[ERR]"}.get(e["status"], "?")
             print(f"{icon} [{e['timestamp'][:19]}] {e['status'].upper():8s}  {e['title'][:55]}")
             if e.get("notes"):
                 print(f"              {e['notes']}")
@@ -1145,6 +1677,32 @@ def main():
         cfg = prompt_config()
     else:
         cfg = load_config()
+
+    if args.browsers is not None:
+        if args.browsers < 1:
+            print("[ERR] --browsers must be >= 1")
+            sys.exit(1)
+        cfg["max_concurrent_browsers"] = args.browsers
+
+    try:
+        cfg["max_concurrent_browsers"] = max(1, int(cfg.get("max_concurrent_browsers", 1)))
+    except (TypeError, ValueError):
+        cfg["max_concurrent_browsers"] = 1
+
+    try:
+        cfg["max_detached_manual_windows"] = max(0, int(cfg.get("max_detached_manual_windows", 2)))
+    except (TypeError, ValueError):
+        cfg["max_detached_manual_windows"] = 2
+
+    # Prompt each run so concurrency can be adjusted without editing config.
+    if args.browsers is None:
+        prompt = f"Number of browsers to open at once [{cfg['max_concurrent_browsers']}]: "
+        raw = input(prompt).strip()
+        if raw:
+            if raw.isdigit() and int(raw) >= 1:
+                cfg["max_concurrent_browsers"] = int(raw)
+            else:
+                print("[WARN] Invalid browser count. Using configured value.")
 
     if not cfg.get("saved_search_url"):
         print("[ERR] No saved_search_url set. Run with --setup.")

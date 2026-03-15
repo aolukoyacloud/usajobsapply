@@ -7,6 +7,8 @@
   ],
   "how_heard": "usajobs",
   "delay_between_apps_seconds": 3,
+  "max_concurrent_browsers": 1,
+  "max_detached_manual_windows": 2,
   "log_file": "usajobs_log.jsonl",
   "skip_already_applied": true,
   "session_file": "usajobs_session.json"
